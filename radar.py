@@ -11,9 +11,18 @@ DB = os.getenv("RADAR_DB", "data/radar.db")
 MARKETS = os.getenv("MARKETS", "US JP KR IN MX ES GB CA ID DE FR").split()
 QUERIES = os.getenv("QUERIES", "#shorts|#shorts animation|#shorts roblox").split("|")
 BR_CHECKS = int(os.getenv("BR_CHECKS", "10"))      # 100 unidades de cota cada
+# Buscas extras de animação 3D / Blender: giram entre execuções para caber na cota grátis (EXTRA_PER_RUN × 100 unidades por execução)
+EXTRA_QUERIES = os.getenv("EXTRA_QUERIES", "3d animation #shorts|blender animation #shorts|#animacion3d|cgi funny #shorts|3d animation story #shorts|did you know 3d animation").split("|")
+EXTRA_MARKETS = os.getenv("EXTRA_MARKETS", "US MX ES GB IN").split()
+EXTRA_PER_RUN = int(os.getenv("EXTRA_PER_RUN", "4"))
 STOP = set("shorts short fyp viral trending trend shortsvideo youtubeshorts youtube video foryou shortsfeed subscribe like new".split())
-CATS = [("Gaming/Roblox", "roblox minecraft gaming gameplay fortnite game"), ("Infantil/Familiar", "kids baby bebe cartoon family"),
-        ("Animação", "animation animated animacao 3d"), ("Humor", "funny meme comedy prank")]
+# Ordem importa no desempate: as mais específicas primeiro.
+CATS = [("Animação 3D/Blender", "3d animacao3d animação3d animacion3d animación3d blender b3d blender3d cgi 3danimation"),
+        ("Curiosidades/Explicativo", "curiosidades curiosidade curiosity curiosidad didyouknow sabias facts fatos secreto secret segredo howitworks comofunciona jamais explained explicado"),
+        ("Animação (geral)", "animação animacao animacion animación cartoon animated animation skit esquete"),
+        ("Gaming/Roblox", "roblox minecraft gaming gameplay fortnite game"), ("Infantil/Familiar", "kids baby bebe cartoon family"),
+        ("Humor", "funny meme comedy prank humor comedia engraçado engracado")]
+M3D = re.compile(r"\b3d\b|anima[cç][aã]o ?3d|animaci[oó]n ?3d|blender|\bcgi\b|\bb3d\b|3d ?animat|\brender\b", re.I)
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS videos(id TEXT PRIMARY KEY,countries TEXT,channel_id TEXT,title TEXT,published TEXT,duration INT,tags TEXT,first_seen TEXT);
 CREATE TABLE IF NOT EXISTS snaps(vid TEXT,ts TEXT,views INT,likes INT,comments INT);
@@ -21,6 +30,7 @@ CREATE TABLE IF NOT EXISTS channels(id TEXT PRIMARY KEY,title TEXT,subs INT,ts T
 CREATE TABLE IF NOT EXISTS trends(key TEXT PRIMARY KEY,first_seen TEXT,last_seen TEXT,data TEXT,analysis TEXT,analysis_ts TEXT);
 CREATE TABLE IF NOT EXISTS hist(key TEXT,ts TEXT,score REAL,vph REAL,views INT,videos INT,br INT);
 CREATE TABLE IF NOT EXISTS alerts(ts TEXT,kind TEXT,key TEXT,msg TEXT,sent INT DEFAULT 0);"""
+MIGRATIONS = ["ALTER TABLE videos ADD COLUMN descr TEXT"]
 
 now = lambda: dt.datetime.now(dt.timezone.utc)
 iso = lambda d: d.strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -41,13 +51,17 @@ def chunks(l, n=50): return [l[i:i + n] for i in range(0, len(l), n)]
 # ---------------- coleta ----------------
 def collect(db):
     found = defaultdict(set)
-    for c in MARKETS:
-        for q in QUERIES:
-            try:
-                r = api("search", part="id", q=q, type="video", videoDuration="short", order="viewCount",
-                        publishedAfter=ago(days=7), regionCode=c, maxResults=50)
-            except Exception as e: print("AVISO", c, q, e); continue
-            for it in r.get("items", []): found[it["id"]["videoId"]].add(c)
+    combos = [(c, q) for c in MARKETS for q in QUERIES]
+    extra = [(c, q) for q in EXTRA_QUERIES for c in EXTRA_MARKETS]
+    if extra and EXTRA_PER_RUN > 0:
+        start = (int(now().timestamp()) // 43200 * EXTRA_PER_RUN) % len(extra)   # muda a cada 12h
+        combos += [extra[(start + i) % len(extra)] for i in range(min(EXTRA_PER_RUN, len(extra)))]
+    for c, q in combos:
+        try:
+            r = api("search", part="id", q=q, type="video", videoDuration="short", order="viewCount",
+                    publishedAfter=ago(days=7), regionCode=c, maxResults=50)
+        except Exception as e: print("AVISO", c, q, e); continue
+        for it in r.get("items", []): found[it["id"]["videoId"]].add(c)
     old = [r[0] for r in db.execute("SELECT id FROM videos WHERE published>?", (ago(days=14),))]
     t, chs = iso(now()), set()
     for grp in chunks(list(set(found) | set(old))):
@@ -56,9 +70,10 @@ def collect(db):
             if dur(v["contentDetails"]["duration"]) > 180: continue
             ex = db.execute("SELECT countries FROM videos WHERE id=?", (v["id"],)).fetchone()
             cs = set(found.get(v["id"], [])) | set((ex[0] if ex else "").split(",")) - {""}
-            db.execute("INSERT INTO videos VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET countries=excluded.countries",
+            db.execute("""INSERT INTO videos(id,countries,channel_id,title,published,duration,tags,first_seen,descr) VALUES(?,?,?,?,?,?,?,?,?)
+                       ON CONFLICT(id) DO UPDATE SET countries=excluded.countries,descr=excluded.descr""",
                        (v["id"], ",".join(sorted(cs)), s["channelId"], s["title"], s["publishedAt"], dur(v["contentDetails"]["duration"]),
-                        json.dumps(s.get("tags", [])[:15]), t))
+                        json.dumps(s.get("tags", [])[:15]), t, (s.get("description") or "")[:400]))
             g = lambda k: int(st[k]) if k in st else None
             db.execute("INSERT INTO snaps VALUES(?,?,?,?,?)", (v["id"], t, g("viewCount"), g("likeCount"), g("commentCount")))
             chs.add(s["channelId"])
@@ -76,13 +91,20 @@ def terms(title, tags, common):
     t |= {a + " " + b for a, b in zip(w, w[1:]) if a not in common and b not in common}
     return {x for x in t if x not in STOP}
 
-def category(k):
+def vtext(x): return " ".join([x["title"], " ".join(json.loads(x["tags"] or "[]")), x.get("descr") or ""]).lower()
+
+def category(k, vids=()):
+    """Vota pelo termo (peso 3) e pelo texto dos vídeos do grupo (título, tags, descrição)."""
+    votes = {}
     for n, ws in CATS:
-        if any(w in k for w in ws.split()): return n
-    return "Entretenimento/Outros"
+        ws = ws.split(); v = 3 * any(w in k for w in ws)
+        v += sum(1 for x in vids if any(w in vtext(x).replace("#", "").replace(" ", "") or w in vtext(x) for w in ws))
+        votes[n] = v
+    best = max(CATS, key=lambda c: votes[c[0]])[0]
+    return best if votes[best] >= 3 or (vids and votes[best] >= .3 * len(vids)) else "Entretenimento/Outros"
 
 def build(db):
-    rows = db.execute("""SELECT v.id,v.countries,v.channel_id,v.title,v.published,v.tags,s.views,c.subs,c.title ch FROM videos v
+    rows = db.execute("""SELECT v.id,v.countries,v.channel_id,v.title,v.published,v.tags,v.descr,s.views,c.subs,c.title ch FROM videos v
       JOIN snaps s ON s.vid=v.id AND s.ts=(SELECT MAX(ts) FROM snaps WHERE vid=v.id) LEFT JOIN channels c ON c.id=v.channel_id
       WHERE v.published>? AND s.views IS NOT NULL""", (ago(days=14),)).fetchall()
     df = defaultdict(int)
@@ -106,7 +128,9 @@ def build(db):
         taken.append(s); chn = defaultdict(int)
         for x in v: chn[x["channel_id"]] += 1
         top = sorted(v, key=lambda x: -x["views"])
-        out.append(dict(key=k, name=k, category=category(k), countries=sorted({c for x in v for c in x["countries"].split(",") if c}),
+        n3d = sum(1 for x in v if M3D.search(vtext(x)))
+        cat = "Animação 3D/Blender" if n3d / len(v) >= .5 else category(k, v)
+        out.append(dict(key=k, name=k, category=cat, anim3d=round(n3d / len(v), 2), blender=any("blender" in vtext(x) for x in v), countries=sorted({c for x in v for c in x["countries"].split(",") if c}),
             videos=len(v), channels=len(chn), views=sum(x["views"] for x in v), vph=round(statistics.median(x["vph"] for x in v), 1),
             max_views=top[0]["views"], small=sum(1 for x in v if x["subs"] is not None and x["subs"] < 50000 and x["views"] >= 100000),
             rep=sum(1 for n in chn.values() if n >= 2) / len(chn),
@@ -155,7 +179,10 @@ def analyze(t):
 Concorrência BR medida: {json.dumps(t['brazil'], ensure_ascii=False)}
 Baseie-se SOMENTE nesses dados; marque inferências com "(inferência)". Não copie vídeos: proponha conteúdo original.
 Responda só JSON com chaves: tendencia_real(bool; false se o termo não for formato/conceito coerente), descartar(bool), explicacao, por_que_funciona,
-publico, diferencial, roteiro, edicao, adaptacao_brasil, ideias(5 strings), titulos_pt(5), ganchos_3s(5), ctas(3), dificuldade, potencial_serie, adaptabilidade(0 a 1)."""
+publico, diferencial, roteiro, edicao, adaptacao_brasil, ideias(5 strings), titulos_pt(5), ganchos_3s(5), ctas(3), dificuldade, potencial_serie, adaptabilidade(0 a 1),
+formato_visual (ex.: "animação 3D", "live action", "gameplay", "2D"), producao_blender (se der para fazer em animação 3D no Blender: personagens/assets,
+cenário, câmera, animações-chave, duração e tempo estimado de produção; senão string vazia).
+Este grupo tem {round(100 * t.get('anim3d', 0))}% dos vídeos marcados como animação 3D/CGI."""
     body = json.dumps({"model": MODEL, "max_tokens": 2500, "messages": [{"role": "user", "content": p}]}).encode()
     rq = urllib.request.Request("https://api.anthropic.com/v1/messages", body,
         {"x-api-key": ANT, "anthropic-version": "2023-06-01", "content-type": "application/json"})
@@ -231,7 +258,8 @@ def export(db):
     for t in ts:
         for c in t["countries"]: cc[c] += 1
     ov = dict(total=len(ts), novas=sum(t["status"] == "novo" for t in ts), crescendo=sum(t["status"] == "crescendo" for t in ts),
-              perdendo=sum(t["status"] == "perdendo força" for t in ts), melhores=sum(t["level"] in (1, 2) for t in ts), paises=dict(cc))
+              perdendo=sum(t["status"] == "perdendo força" for t in ts), melhores=sum(t["level"] in (1, 2) for t in ts),
+              anim3d=sum(t.get("anim3d", 0) >= .3 for t in ts), paises=dict(cc))
     json.dump(dict(generated=iso(now()), overview=ov, trends=ts, alerts=al), open("docs/data.json", "w"), ensure_ascii=False)
 
 def report(db):
@@ -249,6 +277,9 @@ def report(db):
 
 if __name__ == "__main__":
     os.makedirs(os.path.dirname(DB) or ".", exist_ok=True); db = sqlite3.connect(DB); db.row_factory = sqlite3.Row; db.executescript(SCHEMA)
+    for m in MIGRATIONS:
+        try: db.execute(m)
+        except sqlite3.OperationalError: pass
     if sys.argv[1:] == ["report"]: report(db)
     else:
         if not KEY: sys.exit("Defina YOUTUBE_API_KEY")
